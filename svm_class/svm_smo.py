@@ -6,6 +6,7 @@ from builtins import range, input
 # Note: you may need to update your version of future
 # sudo pip install -U future
 
+import warnings
 from sklearn.model_selection import train_test_split
 from sklearn.datasets import load_breast_cancer
 from sklearn.preprocessing import StandardScaler
@@ -14,6 +15,10 @@ from util import get_spiral, get_xor, get_donut, get_clouds, plot_decision_bound
 
 import numpy as np
 import matplotlib.pyplot as plt
+
+# Ensure compatibility with newer numpy versions that removed np.warnings
+if not hasattr(np, 'warnings'):
+  np.warnings = warnings
 
 
 # kernels
@@ -72,12 +77,12 @@ class SVM:
       return False
 
     # Compute kernel & 2nd derivative eta
-    k11 = self.kernel(self.Xtrain[i1], self.Xtrain[i1])
-    k12 = self.kernel(self.Xtrain[i1], self.Xtrain[i2])
-    k22 = self.kernel(self.Xtrain[i2], self.Xtrain[i2])
+    k11 = self.K[i1, i1]
+    k12 = self.K[i1, i2]
+    k22 = self.K[i2, i2]
     eta = k11 + k22 - 2 * k12
     
-    # Usual case - eta is non-negative
+    # Usual case - eta is positive
     if eta > 0:
       a2 = alph2 + y2 * (E1 - E2) / eta
       # Clip a2 based on bounds L & H
@@ -87,31 +92,34 @@ class SVM:
         a2 = H
       # else a2 remains unchanged
             
-    # Unusual case - eta is negative
+    # Unusual case - eta is non-positive
     # alpha2 should be set to whichever extreme (L or H) that yields the lowest
-    # value of the objective
+    # value of the objective along the constrained line
     else:
-      print("***** eta < 0 *****")
-      # keep it to assign it back later
+      print("***** eta <= 0 *****")
+      alphas_i1 = self.alphas[i1]
       alphas_i2 = self.alphas[i2]
-      # alphas_adj = self.alphas.copy()
-      # alphas_adj[i2] = L
+
+      # objective function output with a2 = L and corresponding a1
+      self.alphas[i1] = alph1 + s * (alph2 - L)
       self.alphas[i2] = L
-      # objective function output with a2 = L
       Lobj = self._loss(self.Xtrain, self.Ytrain)
-      # alphas_adj[i2] = H
+
+      # objective function output with a2 = H and corresponding a1
+      self.alphas[i1] = alph1 + s * (alph2 - H)
       self.alphas[i2] = H
-      # objective function output with a2 = H
       Hobj = self._loss(self.Xtrain, self.Ytrain)
+
+      # restore alphas
+      self.alphas[i1] = alphas_i1
+      self.alphas[i2] = alphas_i2
+
       if Lobj < Hobj - self.eps:
         a2 = L
       elif Lobj > Hobj + self.eps:
         a2 = H
       else:
         a2 = alph2
-
-      # now assign it back
-      self.alphas[i2] = alphas_i2
             
     # Push a2 to 0 or C if very close
     if a2 < 1e-8:
@@ -125,6 +133,10 @@ class SVM:
     
     # Calculate new alpha 1 (a1)
     a1 = alph1 + s * (alph2 - a2)
+    if a1 < 1e-8:
+      a1 = 0.0
+    elif a1 > (self.C - 1e-8):
+      a1 = self.C
     
     # Update threshold b to reflect newly calculated alphas
     # Calculate both possible thresholds
@@ -140,24 +152,17 @@ class SVM:
     else:
       b_new = (b1 + b2) * 0.5
 
+    # Update errors for all examples:
+    # E_new = E_old + y1*(a1 - alph1)*K(x1, x) + y2*(a2 - alph2)*K(x2, x) + b_old - b_new
+    self.errors += y1 * (a1 - alph1) * self.K[i1] + y2 * (a2 - alph2) * self.K[i2] + self.b - b_new
+    if 0.0 < a1 < self.C:
+      self.errors[i1] = 0.0
+    if 0.0 < a2 < self.C:
+      self.errors[i2] = 0.0
+
     # Update model object with new alphas & threshold
     self.alphas[i1] = a1
     self.alphas[i2] = a2
-    
-    # Update error cache
-    # Error cache for optimized alphas is set to 0 if they're unbound
-    for index, alph in zip([i1, i2], [a1, a2]):
-      if 0.0 < alph < self.C:
-        self.errors[index] = 0.0
-    
-    # Set non-optimized errors based on equation 12.11 in SMO book
-    # non_opt = [n for n in range(self.N) if (n != i1 and n != i2 and self.alphas[n] < self.C and self.alphas[n] > 0)] #new
-    non_opt = [n for n in range(self.N) if (n != i1 and n != i2)] # old
-    self.errors[non_opt] = self.errors[non_opt] + \
-      y1*(a1 - alph1)*self.kernel(self.Xtrain[i1], self.Xtrain[non_opt]) + \
-      y2*(a2 - alph2)*self.kernel(self.Xtrain[i2], self.Xtrain[non_opt]) + self.b - b_new
-    
-    # Update model threshold
     self.b = b_new
     
     return True
@@ -171,25 +176,26 @@ class SVM:
 
     # Proceed if error is within specified tolerance (tol)
     if ((r2 < -self.tol and alph2 < self.C) or (r2 > self.tol and alph2 > 0)):
+      non_bound = np.where((self.alphas != 0) & (self.alphas != self.C))[0]
         
-      if len(self.alphas[(self.alphas != 0) & (self.alphas != self.C)]) > 1:
-        # Use 2nd choice heuristic is choose max difference in error
+      if len(non_bound) > 1:
+        # Use 2nd choice heuristic: choose max difference in error among non-bound examples
         if self.errors[i2] > 0:
-          i1 = np.argmin(self.errors)
+          i1 = non_bound[np.argmin(self.errors[non_bound])]
         elif self.errors[i2] <= 0:
-          i1 = np.argmax(self.errors)
+          i1 = non_bound[np.argmax(self.errors[non_bound])]
         if self._take_step(i1, i2):
           return 1
           
       # Loop through non-zero and non-C alphas, starting at a random point
       # e.g. [1,2,3,4,5] -> [4,5,1,2,3]
-      for i1 in np.roll(np.where((self.alphas != 0) & (self.alphas != self.C))[0],
-                        np.random.choice(np.arange(self.N))):
-        if self._take_step(i1, i2):
-          return 1
+      if len(non_bound) > 0:
+        for i1 in np.roll(non_bound, np.random.choice(len(non_bound))):
+          if self._take_step(i1, i2):
+            return 1
       
       # loop through all alphas, starting at a random point
-      for i1 in np.roll(np.arange(self.N), np.random.choice(np.arange(self.N))):
+      for i1 in np.roll(np.arange(self.N), np.random.choice(self.N)):
         if self._take_step(i1, i2):
           return 1
     
@@ -204,12 +210,12 @@ class SVM:
     self.N = X.shape[0]
     self.alphas = np.zeros(self.N)
     self.b = 0.
-    self.errors = self._decision_function(self.Xtrain) - self.Ytrain
 
     # kernel matrix
     self.K = self.kernel(X, X)
     self.YY = np.outer(Y, Y)
     self.YYK = self.K * self.YY
+    self.errors = self._decision_function(self.Xtrain) - self.Ytrain
 
     iter_ = 0
     numChanged = 0
@@ -263,10 +269,10 @@ def get_data():
   # data = load_breast_cancer()
   # X, Y = data.data, data.target
 
-  # X, Y = get_xor()
+  X, Y = get_xor()
   # X, Y = get_donut()
   # X, Y = get_spiral()
-  X, Y = get_clouds()
+  # X, Y = get_clouds()
 
   # split the data into train and test sets
   # this lets us simulate how our model will perform in the future
@@ -289,7 +295,7 @@ if __name__ == '__main__':
   Xtest = scaler.transform(Xtest)
 
   # now we'll use our custom implementation
-  model = SVM(kernel=linear)
+  model = SVM(kernel=rbf)
 
   t0 = datetime.now()
   model.fit(Xtrain, Ytrain)
